@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+i#!/usr/bin/env python3
 import os
 import subprocess
 import json
@@ -14,10 +14,12 @@ DOCKER_IMAGE    = "alphafold3"
 ADDL_INFO       = "complex"
 
 # Restrict to a single GPU (choose 0 or 1)
-GPU_ID          = 0   # <<< set to 0 or 1
+GPU_ID          = 0
 # --------------------------------------------
 
 Path(PARENT_DIR).mkdir(parents=True, exist_ok=True)
+
+JOB_DIR_RE = re.compile(rf"^job_(\d{{3}})_(.+?)_{re.escape(ADDL_INFO)}$")
 
 def list_fastas(dir_path: str):
     files = []
@@ -43,40 +45,40 @@ def parse_fasta_header_and_seq(fp: str):
     seq = "".join(seq)
     return header, seq
 
-def find_existing_job_dir(parent_dir: str, header: str, addl: str):
-    """
-    Return full path to existing job dir matching *_<header>_<addl>, or None.
-    """
-    target_suffix = f"_{header}_{addl}"
-    for name in os.listdir(parent_dir):
-        if not name.startswith("job_"):
-            continue
-        if name.endswith(target_suffix):
-            full = os.path.join(parent_dir, name)
-            if os.path.isdir(full):
-                return full
-    return None
+def build_header_to_seq(fasta_dir: str):
+    mapping = {}
+    for fp in list_fastas(fasta_dir):
+        header, seq = parse_fasta_header_and_seq(fp)
+        if header and seq:
+            mapping[header] = seq
+    return mapping
 
-def next_job_index(parent_dir: str) -> int:
+def scan_existing_jobs(parent_dir: str):
     """
-    Find the next available numeric index based on existing job_* dirs.
+    Returns:
+      - jobs: list of dicts with keys {idx:int, header:str, dir:str, has_cif:bool}
+      - max_idx: highest idx seen
     """
+    jobs = []
     max_idx = 0
-    pat = re.compile(r"^job_(\d{3})_")
     for name in os.listdir(parent_dir):
-        m = pat.match(name)
-        if m:
-            try:
-                idx = int(m.group(1))
-                max_idx = max(max_idx, idx)
-            except ValueError:
-                pass
-    return max_idx + 1
+        m = JOB_DIR_RE.match(name)
+        if not m:
+            continue
+        idx = int(m.group(1))
+        header = m.group(2)
+        job_dir = os.path.join(parent_dir, name)
+        max_idx = max(max_idx, idx)
+        jobs.append({
+            "idx": idx,
+            "header": header,
+            "dir": job_dir,
+            "has_cif": has_model_cif(job_dir),
+        })
+    jobs.sort(key=lambda j: j["idx"])
+    return jobs, max_idx
 
 def has_model_cif(job_dir: str) -> bool:
-    """
-    True if any '*_model.cif' exists recursively under job_dir/output.
-    """
     out_dir = os.path.join(job_dir, "output")
     if not os.path.isdir(out_dir):
         return False
@@ -129,10 +131,9 @@ def run_docker(job_dir: str, json_path: str) -> int:
     input_dir  = os.path.join(job_dir, "input")
     output_dir = os.path.join(job_dir, "output")
 
-    # Pin to a single GPU via docker --gpus device=<GPU_ID> and CUDA_VISIBLE_DEVICES
     docker_cmd = [
         "docker", "run", "--rm", "-t",
-        "--gpus", f"device={GPU_ID}",
+        "--gpus", f"device={GPU_ID}",  # expose exactly one GPU
         "--volume", f"{input_dir}:/root/af_input",
         "--volume", f"{output_dir}:/root/af_output",
         "--volume", f"{MODEL_DIR}:/root/models",
@@ -144,68 +145,80 @@ def run_docker(job_dir: str, json_path: str) -> int:
         "--db_dir=/root/public_databases",
         "--output_dir=/root/af_output",
     ]
-
-    # Run and return code
-    proc = subprocess.run(docker_cmd)
-    return proc.returncode
+    return subprocess.run(docker_cmd).returncode
 
 def main():
-    fasta_files = list_fastas(INPUT_FASTA_DIR)
-    total_jobs = len(fasta_files)
+    # Build FASTA header->sequence map once
+    header_to_seq = build_header_to_seq(INPUT_FASTA_DIR)
+
+    # First, scan existing jobs and figure out which are missing CIFs
+    existing_jobs, max_idx = scan_existing_jobs(PARENT_DIR)
+    existing_headers = {j["header"] for j in existing_jobs}
+
+    # 1) PRIORITY: rerun existing jobs missing CIF, in ascending job index
     completed = 0
     rerun = 0
     skipped = 0
     failed = []
 
-    print(f"Found {total_jobs} FASTA files in {INPUT_FASTA_DIR}")
-    # For consistent behavior across runs, iterate in sorted order
-    for fasta_path in fasta_files:
-        header, sequence = parse_fasta_header_and_seq(fasta_path)
-        if not header or not sequence:
-            print(f"Skipping {os.path.basename(fasta_path)} (no header or sequence)")
+    unfinished = [j for j in existing_jobs if not j["has_cif"]]
+    for j in unfinished:
+        job_name = os.path.basename(j["dir"])
+        header = j["header"]
+        seq = header_to_seq.get(header)
+        if not seq:
+            print(f"[WARN] {job_name}: no sequence found for header '{header}' in FASTAs; skipping")
             continue
 
-        # Reuse existing dir if present; else create a new one with next index
-        existing = find_existing_job_dir(PARENT_DIR, header, ADDL_INFO)
-        if existing:
-            job_dir = existing
-            job_name = os.path.basename(job_dir)
+        ensure_dirs(j["dir"])
+        if has_model_cif(j["dir"]):
+            print(f"[SKIP] {job_name} (CIF now present)")
+            skipped += 1
+            continue
+
+        json_path = write_fold_input(j["dir"], job_name, seq)
+        print(f"[RERUN] {job_name}")
+        rc = run_docker(j["dir"], json_path)
+        if rc == 0 and has_model_cif(j["dir"]):
+            completed += 1
+            rerun += 1
         else:
-            idx = next_job_index(PARENT_DIR)
-            job_name = f"job_{idx:03d}_{header}_{ADDL_INFO}"
-            job_dir = os.path.join(PARENT_DIR, job_name)
+            failed.append(job_name)
+
+    # 2) NEW jobs: any FASTA headers not yet in existing job dirs
+    next_idx = max_idx + 1
+    new_headers = [h for h in sorted(header_to_seq.keys()) if h not in existing_headers]
+    for header in new_headers:
+        seq = header_to_seq[header]
+        job_name = f"job_{next_idx:03d}_{header}_{ADDL_INFO}"
+        job_dir  = os.path.join(PARENT_DIR, job_name)
+        next_idx += 1
 
         ensure_dirs(job_dir)
-
         if has_model_cif(job_dir):
             print(f"[SKIP] {job_name} (CIF already present)")
             skipped += 1
             continue
 
-        # Write/refresh input JSON (safe to overwrite)
-        json_path = write_fold_input(job_dir, job_name, sequence)
-
-        # Run (or rerun) the job
-        already_existed = (existing is not None)
-        label = "RERUN" if already_existed else "RUN  "
-        print(f"[{label}] {job_name}")
+        json_path = write_fold_input(job_dir, job_name, seq)
+        print(f"[RUN  ] {job_name}")
         rc = run_docker(job_dir, json_path)
-
         if rc == 0 and has_model_cif(job_dir):
             completed += 1
-            if already_existed:
-                rerun += 1
         else:
             failed.append(job_name)
 
+    # 3) Already-completed jobs (with CIF) were skipped implicitly
+    already_done = sum(1 for j in existing_jobs if j["has_cif"])
+
     print("\nSummary:")
-    print(f"  Completed (with CIF): {completed}")
-    print(f"  Reran existing jobs : {rerun}")
-    print(f"  Skipped (already had CIF): {skipped}")
+    print(f"  Completed (with CIF) this run : {completed}")
+    print(f"  Reran existing jobs           : {rerun}")
+    print(f"  Skipped (already had CIF)     : {already_done} existing + {skipped} during pass")
     if failed:
         print(f"  Failed: {len(failed)}")
-        for j in failed:
-            print(f"    - {j}")
+        for jn in failed:
+            print(f"    - {jn}")
 
 if __name__ == "__main__":
     main()
